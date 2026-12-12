@@ -1,0 +1,73 @@
+# CLion / JetBrains IDE
+.idea/
+*.iml
+.clion.source.upload.marker
+
+# VS Code / Visual Studio
+.vscode/
+.vs/
+*.user
+*.suo
+
+# CMake 构建目录
+build/
+build-*/
+cmake-build-*/
+out/
+
+# CMake 生成文件
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+CPackConfig.cmake
+CPackSourceConfig.cmake
+compile_commands.json
+install_manifest.txt
+CMakeUserPresets.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
+Testing/
+
+# C/C++ 编译产物
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+*.out
+*.pdb
+*.ilk
+*.elf
+
+# 日志及临时文件
+*.log
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+
+# 操作系统生成文件
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Python 缓存及虚拟环境
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 本地环境配置及敏感信息
+.env
+.env.local
+
+# 测试数据集
+.test/
