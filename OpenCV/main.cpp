@@ -1,7 +1,7 @@
 #include <algorithm>
 #include <chrono>
-#include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include <arm_yolo26n.h>
 #include <opencv2/dnn.hpp>
 #include <opencv2/opencv.hpp>
 
@@ -18,8 +19,6 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr int kInputWidth = 512;
-constexpr int kInputHeight = 512;
 constexpr float kConfThreshold = 0.25f;
 constexpr float kNmsThreshold = 0.45f;
 constexpr int kDefaultCameraIndex = 0;
@@ -41,11 +40,29 @@ struct Detection {
     cv::Rect box;
 };
 
-struct LetterboxInfo {
-    cv::Mat image;
+struct ResizePadInfo {
+    cv::Mat resized;
     float scale = 1.0f;
     float padLeft = 0.0f;
     float padTop = 0.0f;
+};
+
+class ArmRuntimeGuard {
+public:
+    explicit ArmRuntimeGuard(y26_native_runtime* runtime = nullptr) : runtime_(runtime) {}
+    ~ArmRuntimeGuard() {
+        if (runtime_ != nullptr) {
+            y26_native_destroy(runtime_);
+        }
+    }
+
+    ArmRuntimeGuard(const ArmRuntimeGuard&) = delete;
+    ArmRuntimeGuard& operator=(const ArmRuntimeGuard&) = delete;
+
+    y26_native_runtime* get() const { return runtime_; }
+
+private:
+    y26_native_runtime* runtime_ = nullptr;
 };
 
 std::string pathToUtf8(const fs::path& p) {
@@ -60,8 +77,7 @@ std::string getClassName(int classId) {
     return "class_" + std::to_string(classId);
 }
 
-// 通过二进制流读取文件，避免 Windows 下非 ASCII 路径导致的加载失败
-bool readFileBytes(const fs::path& filePath, std::vector<uchar>& buffer) {
+bool readFileBytes(const fs::path& filePath, std::vector<uint8_t>& buffer) {
     std::ifstream ifs(filePath, std::ios::binary | std::ios::ate);
     if (!ifs.is_open()) {
         return false;
@@ -75,7 +91,7 @@ bool readFileBytes(const fs::path& filePath, std::vector<uchar>& buffer) {
     return static_cast<bool>(ifs.read(reinterpret_cast<char*>(buffer.data()), size));
 }
 
-fs::path findModelPath() {
+fs::path findArmModelPath() {
     const std::vector<fs::path> candidateDirs = {
         fs::path("..") / "model",
         fs::path("model")
@@ -85,38 +101,43 @@ fs::path findModelPath() {
         if (!fs::exists(dir) || !fs::is_directory(dir)) {
             continue;
         }
-        const fs::path preferred = dir / "best.onnx";
-        if (fs::exists(preferred) && fs::is_regular_file(preferred)) {
+        const fs::path preferred = dir / "yolo26n-640" / "model.bin";
+        if (fs::is_regular_file(preferred)) {
             return preferred;
         }
+        const fs::path direct = dir / "model.bin";
+        if (fs::is_regular_file(direct)) {
+            return direct;
+        }
         for (const auto& entry : fs::directory_iterator(dir)) {
-            if (!entry.is_regular_file()) {
+            if (!entry.is_directory()) {
                 continue;
             }
-            std::string ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (ext == ".onnx") {
-                return entry.path();
+            const fs::path subModel = entry.path() / "model.bin";
+            if (fs::is_regular_file(subModel)) {
+                return subModel;
             }
         }
     }
     return {};
 }
 
-LetterboxInfo letterbox(const cv::Mat& src, int targetW, int targetH) {
-    const float scale = std::min(static_cast<float>(targetW) / static_cast<float>(src.cols),
-                                 static_cast<float>(targetH) / static_cast<float>(src.rows));
-    const int newW = static_cast<int>(std::round(src.cols * scale));
-    const int newH = static_cast<int>(std::round(src.rows * scale));
+// Arm 原生预处理函数要求输入有一条边等于 resolution 且另一条边不超过 resolution，
+// 因此先按比例缩放到最长边等于 resolution，再交由 y26_native_preprocess_image_no_resize 居中补 114 灰边。
+ResizePadInfo resizeForArmPreprocess(const cv::Mat& src, uint32_t resolution) {
+    const float target = static_cast<float>(resolution);
+    const float scale = std::min(target / static_cast<float>(src.cols),
+                                 target / static_cast<float>(src.rows));
 
-    const float dw = static_cast<float>(targetW - newW) * 0.5f;
-    const float dh = static_cast<float>(targetH - newH) * 0.5f;
-
-    const int top = static_cast<int>(std::round(dh - 0.1f));
-    const int bottom = static_cast<int>(std::round(dh + 0.1f));
-    const int left = static_cast<int>(std::round(dw - 0.1f));
-    const int right = static_cast<int>(std::round(dw + 0.1f));
+    int newW = std::clamp(static_cast<int>(std::round(static_cast<float>(src.cols) * scale)),
+                          1, static_cast<int>(resolution));
+    int newH = std::clamp(static_cast<int>(std::round(static_cast<float>(src.rows) * scale)),
+                          1, static_cast<int>(resolution));
+    if (src.cols >= src.rows) {
+        newW = static_cast<int>(resolution);
+    } else {
+        newH = static_cast<int>(resolution);
+    }
 
     cv::Mat resized;
     if (src.cols != newW || src.rows != newH) {
@@ -124,66 +145,45 @@ LetterboxInfo letterbox(const cv::Mat& src, int targetW, int targetH) {
     } else {
         resized = src;
     }
+    if (!resized.isContinuous()) {
+        resized = resized.clone();
+    }
 
-    cv::Mat padded;
-    cv::copyMakeBorder(resized, padded, top, bottom, left, right,
-                       cv::BORDER_CONSTANT, cv::Scalar(114, 114, 114));
-
-    return {padded, scale, static_cast<float>(left), static_cast<float>(top)};
+    const float padLeft = static_cast<float>((static_cast<int>(resolution) - newW) / 2);
+    const float padTop = static_cast<float>((static_cast<int>(resolution) - newH) / 2);
+    return {resized, scale, padLeft, padTop};
 }
 
-std::vector<Detection> postprocessYolov8(const cv::Mat& rawOutput,
-                                         const LetterboxInfo& lb,
-                                         const cv::Size& originalSize,
-                                         float confThreshold,
-                                         float nmsThreshold) {
-    if (rawOutput.empty() || rawOutput.dims < 2 || rawOutput.dims > 3) {
+std::vector<Detection> postprocessArmOutput(const std::vector<float>& output,
+                                            uint32_t numClasses,
+                                            const ResizePadInfo& prep,
+                                            const cv::Size& originalSize,
+                                            float confThreshold,
+                                            float nmsThreshold) {
+    const size_t numAttrs = 4 + static_cast<size_t>(numClasses);
+    if (numClasses == 0 || output.size() < numAttrs || (output.size() % numAttrs) != 0) {
         return {};
     }
 
-    // Ultralytics YOLOv8 检测输出通常为 [1, 4 + num_classes, num_anchors]
-    cv::Mat output2d;
-    if (rawOutput.dims == 3) {
-        if (rawOutput.size[0] != 1) {
-            return {};
-        }
-        const cv::Mat rawCont = rawOutput.isContinuous() ? rawOutput : rawOutput.clone();
-        output2d = rawCont.reshape(1, rawCont.size[1]);
-    } else {
-        output2d = rawOutput;
-    }
+    // 输出张量布局为 [1, 4 + classes, positions]
+    const size_t numPositions = output.size() / numAttrs;
+    const float* cxPtr = output.data();
+    const float* cyPtr = cxPtr + numPositions;
+    const float* wPtr = cyPtr + numPositions;
+    const float* hPtr = wPtr + numPositions;
 
-    if (output2d.type() != CV_32F) {
-        output2d.convertTo(output2d, CV_32F);
-    }
-    if (output2d.rows < output2d.cols) {
-        cv::Mat transposed;
-        cv::transpose(output2d, transposed);
-        output2d = transposed;
-    }
-    if (!output2d.isContinuous()) {
-        output2d = output2d.clone();
-    }
-
-    if (output2d.cols <= 4) {
-        return {};
-    }
-
-    const int numClasses = output2d.cols - 4;
     std::vector<cv::Rect2d> boxes;
     std::vector<float> scores;
     std::vector<int> classIds;
 
-    for (int i = 0; i < output2d.rows; ++i) {
-        const float* row = output2d.ptr<float>(i);
-        const float* classScores = row + 4;
-
+    for (size_t i = 0; i < numPositions; ++i) {
         int bestClassId = 0;
-        float bestScore = classScores[0];
-        for (int c = 1; c < numClasses; ++c) {
-            if (classScores[c] > bestScore) {
-                bestScore = classScores[c];
-                bestClassId = c;
+        float bestScore = output[4 * numPositions + i];
+        for (uint32_t c = 1; c < numClasses; ++c) {
+            const float score = output[(4 + c) * numPositions + i];
+            if (score > bestScore) {
+                bestScore = score;
+                bestClassId = static_cast<int>(c);
             }
         }
 
@@ -191,18 +191,18 @@ std::vector<Detection> postprocessYolov8(const cv::Mat& rawOutput,
             continue;
         }
 
-        const float cx = row[0];
-        const float cy = row[1];
-        const float w = row[2];
-        const float h = row[3];
+        const float cx = cxPtr[i];
+        const float cy = cyPtr[i];
+        const float w = wPtr[i];
+        const float h = hPtr[i];
 
-        const float x1 = std::clamp((cx - w * 0.5f - lb.padLeft) / lb.scale,
+        const float x1 = std::clamp((cx - w * 0.5f - prep.padLeft) / prep.scale,
                                     0.0f, static_cast<float>(originalSize.width));
-        const float y1 = std::clamp((cy - h * 0.5f - lb.padTop) / lb.scale,
+        const float y1 = std::clamp((cy - h * 0.5f - prep.padTop) / prep.scale,
                                     0.0f, static_cast<float>(originalSize.height));
-        const float x2 = std::clamp((cx + w * 0.5f - lb.padLeft) / lb.scale,
+        const float x2 = std::clamp((cx + w * 0.5f - prep.padLeft) / prep.scale,
                                     0.0f, static_cast<float>(originalSize.width));
-        const float y2 = std::clamp((cy + h * 0.5f - lb.padTop) / lb.scale,
+        const float y2 = std::clamp((cy + h * 0.5f - prep.padTop) / prep.scale,
                                     0.0f, static_cast<float>(originalSize.height));
 
         const float boxW = x2 - x1;
@@ -234,23 +234,50 @@ std::vector<Detection> postprocessYolov8(const cv::Mat& rawOutput,
     return detections;
 }
 
-std::vector<Detection> detectFrame(cv::dnn::Net& net, const cv::Mat& frame, double& inferenceMs) {
-    const LetterboxInfo lb = letterbox(frame, kInputWidth, kInputHeight);
-    cv::Mat blob = cv::dnn::blobFromImage(lb.image, 1.0 / 255.0,
-                                          cv::Size(kInputWidth, kInputHeight),
-                                          cv::Scalar(), true, false, CV_32F);
+std::vector<Detection> detectFrame(y26_native_runtime* runtime,
+                                   uint32_t resolution,
+                                   uint32_t numClasses,
+                                   std::vector<float>& inputBuffer,
+                                   std::vector<float>& outputBuffer,
+                                   const cv::Mat& frame,
+                                   double& inferenceMs) {
+    const ResizePadInfo prep = resizeForArmPreprocess(frame, resolution);
 
     const auto start = std::chrono::steady_clock::now();
-    net.setInput(blob);
-    std::vector<cv::Mat> outputs;
-    net.forward(outputs, net.getUnconnectedOutLayersNames());
+    const size_t imageBytes = static_cast<size_t>(prep.resized.rows) * prep.resized.step[0];
+    const y26_native_status prepStatus = y26_native_preprocess_image_no_resize(
+        prep.resized.data,
+        imageBytes,
+        static_cast<size_t>(prep.resized.rows),
+        static_cast<size_t>(prep.resized.cols),
+        prep.resized.step[0],
+        Y26_NATIVE_BGR,
+        inputBuffer.data(),
+        inputBuffer.size() * sizeof(float)
+    );
+    if (prepStatus != Y26_NATIVE_OK) {
+        std::cerr << "Warning: y26_native_preprocess_image_no_resize failed with status "
+                  << prepStatus << std::endl;
+        inferenceMs = 0.0;
+        return {};
+    }
+
+    const y26_native_status execStatus = y26_native_execute(
+        runtime,
+        inputBuffer.data(),
+        inputBuffer.size() * sizeof(float),
+        outputBuffer.data(),
+        outputBuffer.size() * sizeof(float)
+    );
     const auto end = std::chrono::steady_clock::now();
     inferenceMs = std::chrono::duration<double, std::milli>(end - start).count();
 
-    if (outputs.empty()) {
+    if (execStatus != Y26_NATIVE_OK) {
+        std::cerr << "Warning: y26_native_execute failed with status " << execStatus << std::endl;
         return {};
     }
-    return postprocessYolov8(outputs[0], lb, frame.size(), kConfThreshold, kNmsThreshold);
+
+    return postprocessArmOutput(outputBuffer, numClasses, prep, frame.size(), kConfThreshold, kNmsThreshold);
 }
 
 void drawDetections(cv::Mat& image,
@@ -305,29 +332,43 @@ int parseCameraIndex(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const fs::path modelPath = findModelPath();
+    const fs::path modelPath = findArmModelPath();
     if (modelPath.empty()) {
-        std::cerr << "Error: Could not find .onnx model in ../model or ./model" << std::endl;
+        std::cerr << "Error: Could not find model.bin in ../model or ./model" << std::endl;
         return 1;
     }
 
-    std::vector<uchar> modelBuffer;
-    if (!readFileBytes(modelPath, modelBuffer)) {
+    std::vector<uint8_t> modelBytes;
+    if (!readFileBytes(modelPath, modelBytes)) {
         std::cerr << "Error: Failed to read model file: " << pathToUtf8(modelPath) << std::endl;
         return 1;
     }
 
-    cv::dnn::Net net = cv::dnn::readNetFromONNX(modelBuffer);
-    if (net.empty()) {
-        std::cerr << "Error: Failed to load ONNX network from: " << pathToUtf8(modelPath) << std::endl;
+    ArmRuntimeGuard runtimeGuard(y26_native_create(modelBytes.data(), modelBytes.size()));
+    y26_native_runtime* runtime = runtimeGuard.get();
+    if (runtime == nullptr) {
+        std::cerr << "Error: y26_native_create failed for: " << pathToUtf8(modelPath) << std::endl;
         return 1;
     }
-#if CV_VERSION_MAJOR < 5
-    net.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
-    net.setPreferableTarget(cv::dnn::DNN_TARGET_CPU);
-#endif
 
-    std::cout << "Loaded model: " << pathToUtf8(fs::absolute(modelPath)) << std::endl;
+    const uint32_t resolution = y26_native_resolution(runtime);
+    const uint32_t numClasses = y26_native_class_count(runtime);
+    const size_t inputBytes = y26_native_input_bytes(runtime);
+    const size_t outputBytes = y26_native_output_bytes(runtime);
+    if (resolution == 0 || numClasses == 0 || inputBytes == 0 || outputBytes == 0 ||
+        (inputBytes % sizeof(float)) != 0 || (outputBytes % sizeof(float)) != 0) {
+        std::cerr << "Error: Invalid runtime metadata queried from model." << std::endl;
+        return 1;
+    }
+
+    std::vector<float> inputBuffer(inputBytes / sizeof(float));
+    std::vector<float> outputBuffer(outputBytes / sizeof(float));
+
+    std::cout << "Loaded Arm YOLO26n model: " << pathToUtf8(fs::absolute(modelPath))
+              << " (res=" << resolution << "x" << resolution
+              << ", classes=" << numClasses
+              << ", graphs=" << y26_native_graphs(runtime)
+              << ", arena=" << y26_native_arena_bytes(runtime) << " B)" << std::endl;
 
     const int cameraIndex = parseCameraIndex(argc, argv);
 #ifdef __linux__
@@ -340,33 +381,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 像素格式
+    cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
+    // 分辨率
+    cap.set(cv::CAP_PROP_FRAME_WIDTH, 1280);
+    cap.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
+    // 帧率
+    cap.set(cv::CAP_PROP_FPS, 30);
+    // 缓冲区大小（设为 1 可降低画面延迟，部分后端支持）
+    cap.set(cv::CAP_PROP_BUFFERSIZE, 1);
+
     std::cout << "Camera " << cameraIndex << " opened ("
               << static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH)) << "x"
               << static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT))
-              << "). Press ESC or 'q' to exit." << std::endl;
+              << " @ " << cap.get(cv::CAP_PROP_FPS)
+              << " FPS). Press ESC or 'q' to exit." << std::endl;
 
-    const std::string windowName = "YOLO Camera Detection";
+    const std::string windowName = "Arm YOLO26n Camera Detection";
     cv::namedWindow(windowName, cv::WINDOW_NORMAL);
 
     bool windowSized = false;
     int consecutiveFailures = 0;
     auto prevTime = std::chrono::steady_clock::now();
-
-    // 像素格式
-    // USB 摄像头在高分辨率/高帧率下通常需要 MJPG，否则默认 YUYV 带宽不足会掉帧
-    cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
-    // cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y', 'U', 'Y', 'V')); // 无损格式
-
-    // 分辨率
-    cap.set(cv::CAP_PROP_FRAME_WIDTH, 1920);
-    cap.set(cv::CAP_PROP_FRAME_HEIGHT, 1080);
-    // 3840x2160 2592x1944 2048x1536 1920x1080
-
-    // 帧率
-    cap.set(cv::CAP_PROP_FPS, 30);
-
-    // 缓冲区大小（设为 1 可降低画面延迟，部分后端支持）
-    cap.set(cv::CAP_PROP_BUFFERSIZE, 1);
 
     while (true) {
         cv::Mat frame;
@@ -380,7 +416,8 @@ int main(int argc, char** argv) {
         consecutiveFailures = 0;
 
         double inferenceMs = 0.0;
-        const std::vector<Detection> detections = detectFrame(net, frame, inferenceMs);
+        const std::vector<Detection> detections =
+            detectFrame(runtime, resolution, numClasses, inputBuffer, outputBuffer, frame, inferenceMs);
 
         const auto now = std::chrono::steady_clock::now();
         const double frameMs = std::chrono::duration<double, std::milli>(now - prevTime).count();

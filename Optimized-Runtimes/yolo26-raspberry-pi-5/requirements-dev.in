@@ -1,0 +1,14 @@
+--index-url https://pypi.org/simple
+
+-r requirements-build.in
+-r requirements.in
+
+clang-format==23.1.5
+coverage==7.16.1
+gcovr==8.9
+import-linter==2.15
+mypy==2.4.0
+pytest==9.1.1
+PyYAML==6.0.3
+ruff==0.17.2
+vulture==2.16
