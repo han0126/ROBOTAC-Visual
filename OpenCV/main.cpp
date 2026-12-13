@@ -1,14 +1,18 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <arm_yolo26n.h>
@@ -317,21 +321,43 @@ void drawDetections(cv::Mat& image,
                 cv::FONT_HERSHEY_SIMPLEX, 0.75, cv::Scalar(0, 255, 255), 2, cv::LINE_AA);
 }
 
-int parseCameraIndex(int argc, char** argv) {
-    if (argc <= 1) {
-        return kDefaultCameraIndex;
+struct AppOptions {
+    int cameraIndex = kDefaultCameraIndex;
+    bool showWindow = true;
+};
+
+std::atomic<bool> gStopRequested{false};
+
+void handleSignal(int) {
+    gStopRequested.store(true);
+}
+
+AppOptions parseArgs(int argc, char** argv) {
+    AppOptions opts;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--no-gui") {
+            opts.showWindow = false;
+            continue;
+        }
+        try {
+            const int idx = std::stoi(arg);
+            if (idx >= 0) {
+                opts.cameraIndex = idx;
+            }
+        } catch (const std::exception&) {
+            std::cerr << "Warning: Ignoring unknown argument: " << arg << std::endl;
+        }
     }
-    try {
-        const int idx = std::stoi(argv[1]);
-        return idx >= 0 ? idx : kDefaultCameraIndex;
-    } catch (const std::exception&) {
-        return kDefaultCameraIndex;
-    }
+    return opts;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::signal(SIGINT, handleSignal);
+    std::signal(SIGTERM, handleSignal);
+    const AppOptions opts = parseArgs(argc, argv);
     const fs::path modelPath = findArmModelPath();
     if (modelPath.empty()) {
         std::cerr << "Error: Could not find model.bin in ../model or ./model" << std::endl;
@@ -370,7 +396,7 @@ int main(int argc, char** argv) {
               << ", graphs=" << y26_native_graphs(runtime)
               << ", arena=" << y26_native_arena_bytes(runtime) << " B)" << std::endl;
 
-    const int cameraIndex = parseCameraIndex(argc, argv);
+    const int cameraIndex = opts.cameraIndex;
 #ifdef __linux__
     cv::VideoCapture cap(cameraIndex, cv::CAP_V4L2);
 #else
@@ -383,9 +409,9 @@ int main(int argc, char** argv) {
 
     // 像素格式
     cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
-    // 分辨率
-    cap.set(cv::CAP_PROP_FRAME_WIDTH, 1280);
-    cap.set(cv::CAP_PROP_FRAME_HEIGHT, 720);
+    // 分辨率（640x480 刚好匹配 640 模型输入，无需额外缩放且降低传输开销）
+    cap.set(cv::CAP_PROP_FRAME_WIDTH, 640);
+    cap.set(cv::CAP_PROP_FRAME_HEIGHT, 480);
     // 帧率
     cap.set(cv::CAP_PROP_FPS, 30);
     // 缓冲区大小（设为 1 可降低画面延迟，部分后端支持）
@@ -395,25 +421,58 @@ int main(int argc, char** argv) {
               << static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH)) << "x"
               << static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT))
               << " @ " << cap.get(cv::CAP_PROP_FPS)
-              << " FPS). Press ESC or 'q' to exit." << std::endl;
+              << " FPS). "
+              << (opts.showWindow ? "Press ESC or 'q' to exit." : "Headless mode (--no-gui), press Ctrl+C to exit.")
+              << std::endl;
 
     const std::string windowName = "Arm YOLO26n Camera Detection";
-    cv::namedWindow(windowName, cv::WINDOW_NORMAL);
+    if (opts.showWindow) {
+        cv::namedWindow(windowName, cv::WINDOW_NORMAL);
+    }
+
+    std::mutex frameMutex;
+    cv::Mat latestFrame;
+    uint64_t latestSeq = 0;
+
+    std::thread captureThread([&]() {
+        int consecutiveFailures = 0;
+        while (!gStopRequested.load()) {
+            cv::Mat tmp;
+            if (!cap.read(tmp) || tmp.empty()) {
+                if (++consecutiveFailures >= kMaxConsecutiveFailures) {
+                    std::cerr << "Error: Camera stream ended or failed repeatedly." << std::endl;
+                    gStopRequested.store(true);
+                    break;
+                }
+                continue;
+            }
+            consecutiveFailures = 0;
+            {
+                std::lock_guard<std::mutex> lock(frameMutex);
+                latestFrame = std::move(tmp);
+                ++latestSeq;
+            }
+        }
+    });
 
     bool windowSized = false;
-    int consecutiveFailures = 0;
+    uint64_t lastSeq = 0;
     auto prevTime = std::chrono::steady_clock::now();
+    auto lastStatusLog = prevTime;
 
-    while (true) {
+    while (!gStopRequested.load()) {
         cv::Mat frame;
-        if (!cap.read(frame) || frame.empty()) {
-            if (++consecutiveFailures >= kMaxConsecutiveFailures) {
-                std::cerr << "Error: Camera stream ended or failed repeatedly." << std::endl;
-                break;
+        {
+            std::lock_guard<std::mutex> lock(frameMutex);
+            if (latestSeq != lastSeq && !latestFrame.empty()) {
+                frame = latestFrame;
+                lastSeq = latestSeq;
             }
+        }
+        if (frame.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
         }
-        consecutiveFailures = 0;
 
         double inferenceMs = 0.0;
         const std::vector<Detection> detections =
@@ -426,34 +485,48 @@ int main(int argc, char** argv) {
 
         if (!detections.empty()) {
             std::cout << "Detected " << detections.size() << " object(s) in "
-                      << std::fixed << std::setprecision(1) << inferenceMs << " ms:" << std::endl;
+                      << std::fixed << std::setprecision(1) << inferenceMs << " ms"
+                      << " (FPS: " << fps << "):" << std::endl;
             for (const auto& det : detections) {
                 std::cout << "  - " << getClassName(det.classId)
                           << " conf=" << std::fixed << std::setprecision(3) << det.confidence
                           << " box=[" << det.box.x << ", " << det.box.y << ", "
                           << det.box.width << ", " << det.box.height << "]" << std::endl;
             }
+        } else if (!opts.showWindow &&
+                   std::chrono::duration<double>(now - lastStatusLog).count() >= 1.0) {
+            std::cout << "Inference: " << std::fixed << std::setprecision(1) << inferenceMs
+                      << " ms | FPS: " << fps << " | Detections: 0" << std::endl;
+            lastStatusLog = now;
         }
 
-        drawDetections(frame, detections, inferenceMs, fps);
+        if (opts.showWindow) {
+            cv::Mat displayImg = frame.clone();
+            drawDetections(displayImg, detections, inferenceMs, fps);
 
-        if (!windowSized) {
-            cv::resizeWindow(windowName, std::min(frame.cols, 1280), std::min(frame.rows, 960));
-            windowSized = true;
-        }
-        cv::imshow(windowName, frame);
+            if (!windowSized) {
+                cv::resizeWindow(windowName, std::min(displayImg.cols, 1280), std::min(displayImg.rows, 960));
+                windowSized = true;
+            }
+            cv::imshow(windowName, displayImg);
 
-        const int key = cv::waitKey(1);
-        if (key == 27 || key == 'q' || key == 'Q') {
-            break;
-        }
-        if (cv::getWindowProperty(windowName, cv::WND_PROP_VISIBLE) < 1) {
-            break;
+            const int key = cv::waitKey(1);
+            if (key == 27 || key == 'q' || key == 'Q' ||
+                cv::getWindowProperty(windowName, cv::WND_PROP_VISIBLE) < 1) {
+                gStopRequested.store(true);
+                break;
+            }
         }
     }
 
+    gStopRequested.store(true);
+    if (captureThread.joinable()) {
+        captureThread.join();
+    }
     cap.release();
-    cv::destroyAllWindows();
+    if (opts.showWindow) {
+        cv::destroyAllWindows();
+    }
 
     return 0;
 }
