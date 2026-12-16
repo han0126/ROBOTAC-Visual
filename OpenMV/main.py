@@ -1,4 +1,3 @@
-
 import csi
 import image
 import time
@@ -11,7 +10,7 @@ from machine import UART
 
 TARGET_ID = -1
 
-DEBUG = True
+DEBUG = False  # 在 OpenMV IDE 中调试时改为 True，开启绘图和打印
 
 ALPHA = 0.4
 ANGLE_ALPHA = 0.4
@@ -24,6 +23,8 @@ MAX_LOST = 3
 SEND_INTERVAL = 30
 
 BAUDRATE = 115200
+MAX_CMD_LEN = 32
+CMD_TIMEOUT_MS = 300  # 丢弃长时间未收到结束符的半条指令
 
 # ==============================
 # UART3初始化
@@ -56,7 +57,8 @@ cam.snapshot(time=2000)
 cam.auto_gain(False)
 cam.auto_whitebal(False)
 
-clock = time.clock()
+if DEBUG:
+    clock = time.clock()
 
 # ==============================
 # 运行状态
@@ -66,27 +68,10 @@ clock = time.clock()
 # True：开始识别
 running = False
 
-# 串口接收缓冲区
+# 按行接收，超长行丢弃到下一个结束符
 rx_buffer = bytearray()
-
-# 防止异常长指令占用内存
-MAX_CMD_LEN = 32
 rx_overflow = False
-
-# ==============================
-# 识别变量
-# ==============================
-
-filter_x = 0.0
-filter_y = 0.0
-filter_angle = 0.0
-
-last_id = -1
-lost_count = MAX_LOST
-
-tracking = False
-
-last_send = time.ticks_ms()
+last_rx = time.ticks_ms()
 
 # ==============================
 # 工具函数
@@ -108,13 +93,8 @@ def deadzone(value, threshold):
 
 def reset_tracking():
 
-    global filter_x
-    global filter_y
-    global filter_angle
-    global last_id
-    global lost_count
-    global tracking
-    global last_send
+    global filter_x, filter_y, filter_angle
+    global last_id, lost_count, tracking, last_send
 
     filter_x = 0.0
     filter_y = 0.0
@@ -157,82 +137,78 @@ def send_data(tag_id, x, y, angle):
 # ==============================
 
 def handle_command(cmd):
-
+    """返回本条指令是否要求丢弃正在处理的图像。"""
     global running
 
-    # 启动识别
     if cmd == b"START":
-
-        # 防止重复START导致滤波器反复重置
+        # 允许主控重试，重复 START 只回执，不重置跟踪。
         if not running:
-
             reset_tracking()
-
             running = True
-
         uart_send("$OK,START#")
 
-    # 停止识别
     elif cmd == b"STOP":
-
         running = False
-
         reset_tracking()
-
         uart_send("$OK,STOP#")
+        return True
+
+    elif cmd == b"STATUS":
+        uart_send("$STATUS,RUNNING#" if running else "$STATUS,IDLE#")
+
+    elif cmd:
+        uart_send("$ERR,CMD#")
+
+    return False
 
 
 # ==============================
 # 串口接收函数
 # ==============================
 
-def receive_command():
+def receive_commands():
+    """处理本批串口数据。只要收到过 STOP，就作废当前帧。"""
+    global rx_buffer, rx_overflow, last_rx
 
-    global rx_buffer
-    global rx_overflow
+    available = uart.any()
+    if not available:
+        return False
 
-    if not uart.any():
-        return
-
-    data = uart.read()
-
+    data = uart.read(min(available, 64))
     if not data:
-        return
+        return False
 
-    # 逐字节解析，处理粘包和半包
+    now = time.ticks_ms()
+    if (rx_buffer or rx_overflow) and time.ticks_diff(now, last_rx) >= CMD_TIMEOUT_MS:
+        rx_buffer = bytearray()
+        rx_overflow = False
+    last_rx = now
+
+    discard_frame = False
     for ch in data:
-
-        # 回车或换行作为指令结束符
-        if ch == 10 or ch == 13:
-
-            if not rx_overflow and len(rx_buffer) > 0:
-
-                cmd = bytes(rx_buffer).strip()
-
-                handle_command(cmd)
-
+        if ch == 10 or ch == 13:  # LF、CR 或 CRLF
+            if rx_overflow:
+                uart_send("$ERR,LENGTH#")
+            elif rx_buffer:
+                if handle_command(bytes(rx_buffer).strip()):
+                    discard_frame = True
             rx_buffer = bytearray()
             rx_overflow = False
-
         elif not rx_overflow:
-
             if len(rx_buffer) < MAX_CMD_LEN:
-
                 rx_buffer.append(ch)
-
             else:
-
-                rx_buffer = bytearray()
                 rx_overflow = True
+
+    return discard_frame
 
 
 # ==============================
 # 上电完成，等待STM32指令
 # ==============================
 
-if DEBUG:
-    print("OpenMV Ready")
-    print("Waiting for START...")
+reset_tracking()
+uart_send("$READY#")
 
 
 # ==============================
@@ -242,7 +218,7 @@ if DEBUG:
 while True:
 
     # 每次循环优先接收STM32指令
-    receive_command()
+    receive_commands()
 
     # ==========================
     # 待机状态
@@ -260,9 +236,14 @@ while True:
     # 运行状态
     # ==========================
 
-    clock.tick()
+    if DEBUG:
+        clock.tick()
 
     img = cam.snapshot()
+
+    # 采集期间若已收到 STOP，省去本帧识别。
+    if receive_commands():
+        continue
 
     center_x = img.width() // 2
     center_y = img.height() // 2
@@ -272,11 +253,8 @@ while True:
         families=image.TAG36H11
     )
 
-    # 识别完成后再次检查串口
-    receive_command()
-
-    # 如果收到STOP，立即跳过本帧处理
-    if not running:
+    # 即使 STOP 和 START 在同一批数据里，也不能沿用旧帧。
+    if receive_commands():
         continue
 
     # ==========================
@@ -432,6 +410,10 @@ while True:
     # ==========================
     # 定时发送识别数据
     # ==========================
+
+    # 处理图像或绘图期间收到的 STOP 优先于坐标发送。
+    if receive_commands():
+        continue
 
     now = time.ticks_ms()
 
