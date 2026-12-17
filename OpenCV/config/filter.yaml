@@ -1,0 +1,19 @@
+%YAML:1.0
+---
+# 只作用于实时篮板中心的水平距离 D 和相对高度 dH。修改后重启程序。
+enabled: 1
+log_raw: 0                    # 1 在控制台追加原始 D、dH，便于对比
+
+# 自适应低通。静止时调低 min_cutoff_hz 更平稳，移动时调高 beta 更跟手。
+min_cutoff_hz: 1.2
+beta: 8.0                     # 每增加 1 m/s 速度，截止频率增加的 Hz 数
+derivative_cutoff_hz: 1.3     # 速度估计的低通截止频率
+
+# 两个方向任一变化超过「基础容差 + 速度上限 × 时间间隔」时暂缓更新。
+distance_tolerance_mm: 90.0
+height_tolerance_mm: 45.0
+distance_speed_mm_s: 3000.0
+height_speed_mm_s: 1200.0
+confirm_frames: 2             # 连续几帧跳变且彼此一致，才切换至新值
+reset_after_ms: 350.0         # 超过此时间未收到可信测量，重新初始化
+match_widths: 1.0             # 同一目标允许的图像中心位移，以前一帧篮板宽度为单位

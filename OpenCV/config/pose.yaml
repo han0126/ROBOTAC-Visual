@@ -1,0 +1,20 @@
+%YAML:1.0
+---
+# 与原图 A/B/C/D 四角对应的篮板黑色外框，单位 mm
+board_width_mm: 400.0
+board_height_mm: 250.0
+
+# 相机安装角，单位度。镜头上仰为正，沿视线看顺时针横滚为正，向右偏航为正。
+pitch_deg: 0.0
+roll_deg: 0.0
+yaw_deg: 0.0
+
+# 四角重投影的像素 RMS 上限，超限时只保留边框
+max_reprojection_rms_px: 3.0
+
+# 篮圈中心相对篮板中心的偏移，沿板面向右、向下、垂直板面朝场内为正。
+# 0 仅计算篮板，1 额外计算篮圈。请先实测并填写下列偏移再启用。
+hoop_enabled: 0
+hoop_right_mm: 0.0
+hoop_down_mm: 0.0
+hoop_out_mm: 0.0
